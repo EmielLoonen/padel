@@ -1,6 +1,10 @@
 import express, { Request, Response } from 'express';
+import { PrismaClient } from '@prisma/client';
 
+const prisma = new PrismaClient();
 const router = express.Router();
+
+const CODE_PATTERN = /^[A-Z0-9]{2,12}$/;
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -97,9 +101,71 @@ router.get('/:code/score/stream', (req: Request, res: Response) => {
   });
 });
 
+// GET /courts — court picker page (enter a code or pick a suggested court)
+router.get('/', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/html');
+  res.send(buildPickerHtml());
+});
+
+// GET /courts/upcoming — suggested courts for the picker: live courts first, then the next sessions
+router.get('/upcoming', async (_req: Request, res: Response) => {
+  try {
+    // Include yesterday so late sessions and timezone offsets don't drop today's courts
+    const from = new Date();
+    from.setUTCHours(0, 0, 0, 0);
+    from.setUTCDate(from.getUTCDate() - 1);
+    const to = new Date(from);
+    to.setUTCDate(to.getUTCDate() + 9);
+
+    const courts = await prisma.court.findMany({
+      where: { session: { date: { gte: from, lt: to } } },
+      select: {
+        watchCode: true,
+        courtNumber: true,
+        startTime: true,
+        duration: true,
+        session: { select: { date: true, venueName: true } },
+      },
+    });
+
+    const now = Date.now();
+    const suggestions = courts
+      .map((c) => {
+        const [h, m] = c.startTime.split(':').map(Number);
+        const start = new Date(c.session.date);
+        start.setUTCHours(h || 0, m || 0, 0, 0);
+        const live = getValidEntry(c.watchCode.toUpperCase());
+        return {
+          code: c.watchCode,
+          courtNumber: c.courtNumber,
+          venueName: c.session.venueName,
+          date: c.session.date.toISOString().slice(0, 10),
+          startTime: c.startTime,
+          live: !!live && !live.score.isCompleted,
+          start: start.getTime(),
+          end: start.getTime() + c.duration * 60 * 1000,
+        };
+      })
+      // Drop courts that finished more than 2 hours ago, unless they still have a live score
+      .filter((c) => c.live || c.end > now - 2 * 60 * 60 * 1000)
+      .sort((a, b) => Number(b.live) - Number(a.live) || a.start - b.start)
+      .slice(0, 8)
+      .map(({ start, end, ...rest }) => rest);
+
+    res.json({ courts: suggestions });
+  } catch (error) {
+    console.error('Failed to load upcoming courts:', error);
+    res.status(500).json({ error: 'Failed to load upcoming courts' });
+  }
+});
+
 // GET /courts/:code — browser-accessible HTML scoreboard
 router.get('/:code', (req: Request, res: Response) => {
   const code = req.params.code.toUpperCase();
+  // The code is interpolated into the HTML, so only accept plain codes
+  if (!CODE_PATTERN.test(code)) {
+    return res.redirect('/courts');
+  }
   res.setHeader('Content-Type', 'text/html');
   res.send(buildScoreboardHtml(code));
 });
@@ -252,6 +318,7 @@ function buildScoreboardHtml(code: string): string {
       color: #fff;
       letter-spacing: .2em;
       opacity: .4;
+      text-decoration: none;
     }
     .corner-tr {
       position: absolute;
@@ -305,6 +372,7 @@ function buildScoreboardHtml(code: string): string {
   <div id="waiting">
     <div>Waiting for score...</div>
     <div class="code">${code}</div>
+    <a href="/courts" style="color:#9ca3af;font-size:2vh;margin-top:2vh">Choose another court</a>
   </div>
 
   <div id="board">
@@ -327,7 +395,7 @@ function buildScoreboardHtml(code: string): string {
       <div class="set-dash">–</div>
       <div class="set-score" id="set-t2">0</div>
 
-      <div class="corner-tl">${code}</div>
+      <a class="corner-tl" href="/courts" title="Change court">${code}</a>
       <div class="corner-tr">
         <div class="status-dot" id="status-dot"></div>
         <span id="status-text">Live</span>
@@ -339,6 +407,7 @@ function buildScoreboardHtml(code: string): string {
 
   <script>
     const CODE = '${code}';
+    try { localStorage.setItem('lastCourtCode', CODE); } catch {}
 
     function updateDisplay(data) {
       const p = data.players || {};
@@ -425,6 +494,197 @@ function buildScoreboardHtml(code: string): string {
     }
 
     connect();
+  </script>
+</body>
+</html>`;
+}
+
+function buildPickerHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PadelScore — Choose court</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      background: #08080d;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+    main {
+      max-width: 520px;
+      margin: 0 auto;
+      padding: 8vh 16px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+    h1 { font-size: 28px; font-weight: 800; text-align: center; }
+    .sub { color: #9ca3af; text-align: center; margin-top: 6px; font-size: 15px; }
+    form { display: flex; gap: 10px; }
+    input {
+      flex: 1;
+      min-width: 0;
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: .3em;
+      text-transform: uppercase;
+      text-align: center;
+      padding: 12px;
+      border-radius: 12px;
+      border: 2px solid #2a2a3a;
+      background: #12121a;
+      color: #fff;
+      outline: none;
+    }
+    input:focus { border-color: #4ade80; }
+    button.go {
+      font-size: 18px;
+      font-weight: 700;
+      padding: 0 22px;
+      border: 0;
+      border-radius: 12px;
+      background: #4ade80;
+      color: #08080d;
+      cursor: pointer;
+    }
+    button.go:disabled { opacity: .4; cursor: default; }
+    h2 {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: .15em;
+      text-transform: uppercase;
+      color: #9ca3af;
+      margin-bottom: 10px;
+    }
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    a.court {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: #12121a;
+      border: 1px solid #1f1f2e;
+      color: #fff;
+      text-decoration: none;
+    }
+    a.court:hover, a.court:focus { border-color: #4ade80; outline: none; }
+    a.court.first { border-color: #4ade80; }
+    .court .code { font-size: 22px; font-weight: 800; letter-spacing: .15em; font-variant-numeric: tabular-nums; }
+    .court .info { flex: 1; min-width: 0; }
+    .court .venue { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .court .when { color: #9ca3af; font-size: 14px; margin-top: 2px; }
+    .badge {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #4ade80;
+      color: #08080d;
+      flex-shrink: 0;
+    }
+    .badge.muted { background: #2a2a3a; color: #d1d5db; }
+    .empty { color: #6b7280; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div>
+      <h1>PadelScore</h1>
+      <p class="sub">Enter the court code from the watch or session page</p>
+    </div>
+
+    <form id="form" autocomplete="off">
+      <input id="code" maxlength="12" placeholder="CODE" autocapitalize="characters" spellcheck="false" autofocus>
+      <button class="go" id="go" type="submit" disabled>Go</button>
+    </form>
+
+    <section id="last-section" hidden>
+      <h2>Last used</h2>
+      <div class="list" id="last"></div>
+    </section>
+
+    <section>
+      <h2>Suggested courts</h2>
+      <div class="list" id="suggestions"><p class="empty">Loading…</p></div>
+    </section>
+  </main>
+
+  <script>
+    const input = document.getElementById('code');
+    const go = document.getElementById('go');
+
+    function clean(v) { return v.toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+    function open(code) { location.href = '/courts/' + encodeURIComponent(clean(code)); }
+
+    input.addEventListener('input', () => {
+      input.value = clean(input.value);
+      go.disabled = input.value.length < 2;
+    });
+    document.getElementById('form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (input.value.length >= 2) open(input.value);
+    });
+
+    function el(tag, cls, text) {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    }
+
+    function whenLabel(c) {
+      const d = new Date(c.date + 'T00:00:00');
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const diff = Math.round((d - today) / 86400000);
+      const day = diff === 0 ? 'Today' : diff === 1 ? 'Tomorrow' : diff === -1 ? 'Yesterday'
+        : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+      return day + ' · ' + c.startTime + ' · Court ' + c.courtNumber;
+    }
+
+    function courtRow(c, first) {
+      const a = el('a', 'court' + (first ? ' first' : ''));
+      a.href = '/courts/' + encodeURIComponent(c.code);
+      a.appendChild(el('div', 'code', c.code));
+      const info = el('div', 'info');
+      info.appendChild(el('div', 'venue', c.venueName));
+      info.appendChild(el('div', 'when', whenLabel(c)));
+      a.appendChild(info);
+      if (c.live) a.appendChild(el('span', 'badge', 'LIVE'));
+      else if (first) a.appendChild(el('span', 'badge muted', 'Next'));
+      return a;
+    }
+
+    let last = null;
+    try { last = localStorage.getItem('lastCourtCode'); } catch {}
+    if (last) {
+      const a = el('a', 'court');
+      a.href = '/courts/' + encodeURIComponent(last);
+      a.appendChild(el('div', 'code', last));
+      document.getElementById('last').appendChild(a);
+      document.getElementById('last-section').hidden = false;
+    }
+
+    fetch('/courts/upcoming')
+      .then((r) => r.ok ? r.json() : Promise.reject())
+      .then(({ courts }) => {
+        const box = document.getElementById('suggestions');
+        box.innerHTML = '';
+        if (!courts.length) {
+          box.appendChild(el('p', 'empty', 'No upcoming sessions found. Enter a code above.'));
+          return;
+        }
+        courts.forEach((c, i) => box.appendChild(courtRow(c, i === 0)));
+      })
+      .catch(() => {
+        const box = document.getElementById('suggestions');
+        box.innerHTML = '';
+        box.appendChild(el('p', 'empty', 'Could not load suggestions. Enter a code above.'));
+      });
   </script>
 </body>
 </html>`;
